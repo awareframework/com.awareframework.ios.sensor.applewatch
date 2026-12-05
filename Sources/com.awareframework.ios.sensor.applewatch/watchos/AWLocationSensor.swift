@@ -192,10 +192,12 @@ extension AWLocationSensor: CLLocationManagerDelegate {
     }
 
     public func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        AWDiagnosticsLog.shared.log(.error, "location", "Location updates failed: \(error.localizedDescription)")
         print(error)
     }
     
     public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        AWDiagnosticsLog.shared.log(.info, "location", "Location authorization status: \(manager.authorizationStatus.rawValue)")
         print(#function, manager.authorizationStatus)
         switch locationManager.authorizationStatus {
         case .authorizedAlways, .authorizedWhenInUse:

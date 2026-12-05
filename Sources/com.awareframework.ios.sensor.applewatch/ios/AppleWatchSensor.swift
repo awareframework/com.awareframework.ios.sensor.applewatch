@@ -2,6 +2,7 @@
 
 import Foundation
 import WatchConnectivity
+import UserNotifications
 import com_awareframework_ios_core
 import com_awareframework_ios_sensor_uwb_shared
 import com_awareframework_ios_sensor_applewatch_shared
@@ -34,6 +35,9 @@ public class AppleWatchSensor: AwareSensor {
         public var sensorObserver:AppleWatchObserver?
 
         public var keepOriginalFileFromWatch:Bool = false
+        /// Show a notification on the iPhone when the watch app could not resume its audio capture
+        /// after an interruption (Siri, calls) and waits to be opened (default = `true`)
+        public var resumeNotificationEnabled: Bool = true
         public var autoSaveReceivedData:Bool = true
 
         // Watch sensor enable/disable flags
@@ -388,6 +392,14 @@ public class AppleWatchSensor: AwareSensor {
 
         if CONFIG.debug {
             print("\(#function): \(fileName) received, metadata=\(file.metadata?.description ?? "nil")")
+        }
+
+        // Diagnostics log of the watch app (AWDiagnosticsLog.sendToPhone): kept in Documents as is
+        if file.metadata?["type"] as? String == "AWDiagnosticsLog" {
+            if CONFIG.debug {
+                print("\(#function): watch diagnostics log saved -> \(newPath.path)")
+            }
+            return
         }
 
         // AWDataTransferManager files can be identified by metadata or filename.
@@ -746,6 +758,10 @@ public class AppleWatchSensor: AwareSensor {
     public func didReceive(message: [String : Any],
                            replyHandler: @escaping ([String : Any]) -> Void) {
         lastCommunicationMessageAt = Date()
+        if handleResumeNotificationMessage(message, via: "message+reply") {
+            replyHandler(["status": "ok"])
+            return
+        }
         if let method = message["method"] as? String {
             if (method == "get_settings") {
                 let settings = self.watchSettings()
@@ -1420,6 +1436,7 @@ extension AppleWatchSensor: WCSessionDelegate  {
     
     public func session(_ session: WCSession, didReceiveMessage message: [String : Any]) {
         lastCommunicationMessageAt = Date()
+        if handleResumeNotificationMessage(message, via: "message") { return }
         messageHandler?(message)
         if let status = message["status"] as? Int {
             if (status == 1) {
@@ -1432,6 +1449,13 @@ extension AppleWatchSensor: WCSessionDelegate  {
         }
     }
     
+    /// Queued messages from the watch (the resume notification is sent this way too, so it arrives
+    /// even when the iPhone was not reachable)
+    public func session(_ session: WCSession, didReceiveUserInfo userInfo: [String : Any] = [:]) {
+        lastCommunicationMessageAt = Date()
+        _ = handleResumeNotificationMessage(userInfo, via: "userInfo")
+    }
+
     public func session(_ session: WCSession,
                         didReceiveApplicationContext applicationContext: [String : Any]) {
         lastCommunicationMessageAt = Date()
@@ -1444,6 +1468,93 @@ extension AppleWatchSensor: WCSessionDelegate  {
         didReceive(message: message, replyHandler: replyHandler)
     }
     
+}
+
+// MARK: - Resume notification
+
+extension AppleWatchSensor {
+    private static let resumeNotificationIdentifier = "com.awareframework.ios.applewatch.resume_sensing"
+    private static let resumeNotificationLastEventKey = "com.awareframework.ios.applewatch.resume_sensing.last_sent_at"
+    private static let resumeLogQueue = DispatchQueue(label: "com.awareframework.ios.applewatch.resume_log")
+
+    /// Documents/aware_watch_resume_notifications.log (visible in the Files app): what the iPhone did
+    /// with the watch's resume notification messages, for checking that they arrive and show
+    static func appendResumeLog(_ text: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date()))\t\(text)\n"
+        resumeLogQueue.async {
+            guard let data = line.data(using: .utf8),
+                  let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+            let url = docs.appendingPathComponent("aware_watch_resume_notifications.log")
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 256 * 1024 {
+                try? FileManager.default.removeItem(at: url)
+            }
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                try? data.write(to: url)
+            }
+        }
+    }
+
+    /// Show or remove the "Apple Watch sensing paused" notification for a message of
+    /// `AWResumeNotificationMessage`. Returns false if the message is something else.
+    func handleResumeNotificationMessage(_ message: [String: Any], via channel: String) -> Bool {
+        guard message["method"] as? String == AWResumeNotificationMessage.method else { return false }
+        guard let action = message["action"] as? String,
+              let sentAt = message["sent_at"] as? Double else { return true }
+        let age = Date().timeIntervalSince1970 - sentAt
+        Self.appendResumeLog("received \(action) via \(channel), sent \(Int(age))s ago")
+
+        // The same event arrives twice (message and user info), and the two ways can arrive out of
+        // order: keep only events newer than the last one handled
+        let defaults = UserDefaults.standard
+        guard sentAt > defaults.double(forKey: Self.resumeNotificationLastEventKey) else {
+            Self.appendResumeLog("ignored (duplicate or older)")
+            return true
+        }
+        defaults.set(sentAt, forKey: Self.resumeNotificationLastEventKey)
+
+        let center = UNUserNotificationCenter.current()
+        switch action {
+        case AWResumeNotificationMessage.schedule:
+            guard CONFIG.resumeNotificationEnabled else { return true }
+            let delay = message["delay"] as? Double ?? 30
+            let reason = message["reason"] as? String ?? "Audio capture was interrupted"
+            // Counted from the interruption on the watch: a late message is shown at once
+            let fireIn = max(1, sentAt + delay - Date().timeIntervalSince1970)
+            let content = UNMutableNotificationContent()
+            content.title = "Apple Watch sensing paused"
+            content.body = "\(reason). Open AWARE on your Apple Watch to resume sensing."
+            content.sound = .default
+            content.userInfo = ["aware_watch_resume_sensing": true]
+            let request = UNNotificationRequest(
+                identifier: Self.resumeNotificationIdentifier,
+                content: content,
+                trigger: UNTimeIntervalNotificationTrigger(timeInterval: fireIn, repeats: false)
+            )
+            center.add(request) { [weak self] error in
+                if let error {
+                    self?.lastCommunicationError = "Resume notification: \(error.localizedDescription)"
+                    Self.appendResumeLog("schedule failed: \(error.localizedDescription)")
+                }
+            }
+            center.getNotificationSettings { settings in
+                Self.appendResumeLog("scheduled in \(Int(fireIn))s; authorization \(settings.authorizationStatus.rawValue) (0 not determined, 1 denied, 2 authorized, 3 provisional), alert \(settings.alertSetting.rawValue), lock screen \(settings.lockScreenSetting.rawValue)")
+            }
+            if CONFIG.debug {
+                print("[AppleWatchSensor] resume notification in \(Int(fireIn))s: \(reason)")
+            }
+        case AWResumeNotificationMessage.cancel:
+            center.removePendingNotificationRequests(withIdentifiers: [Self.resumeNotificationIdentifier])
+            center.removeDeliveredNotifications(withIdentifiers: [Self.resumeNotificationIdentifier])
+            Self.appendResumeLog("cancelled")
+        default:
+            break
+        }
+        return true
+    }
 }
 
 #elseif os(watchOS)

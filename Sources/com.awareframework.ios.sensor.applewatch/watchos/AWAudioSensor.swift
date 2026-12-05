@@ -84,6 +84,7 @@ extension AWAudioSensor: SNResultsObserving {
     }
 
     public func request(_ request: SNRequest, didFailWithError error: Error) {
+        AWDiagnosticsLog.shared.log(.error, "audio", "Sound classification failed: \(error.localizedDescription)")
         if CONFIG.debug {
             print(TAG, "SoundAnalysis request failed:", error.localizedDescription)
         }
@@ -120,6 +121,15 @@ final public class AWAudioSensor: AwareSensor, ObservableObject{
 //    public var config = AWSensorConfig()
     var timer:Timer?
     private var isSuspended = false
+    /// Set by start() and cleared by stop(): interruptions and restarts only act while it is set
+    private var wantsRunning = false
+    private var restartAttempt = 0
+    private var restartWorkItem: DispatchWorkItem?
+    /// The engine has its tap installed and was started once: it can be resumed in place
+    private var isCaptureSetUp = false
+    /// Restart delays after a failed start (seconds); then it waits for resumeIfNeeded()
+    private let restartDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30]
+    private var observers: [NSObjectProtocol] = []
     private var dutyCycleActiveUntil: Date?
     private var dutyCycleRestUntil: Date?
     private let dutyCycleLock = NSLock()
@@ -187,6 +197,23 @@ final public class AWAudioSensor: AwareSensor, ObservableObject{
                                                selector: #selector(handleInterruption),
                                                name: AVAudioSession.interruptionNotification,
                                                object: AVAudioSession.sharedInstance())
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
+                                            object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] _ in
+            guard let self, self.wantsRunning else { return }
+            // The engine and session are invalid after a reset: start again from scratch
+            self.restart(reason: "media services were reset")
+        })
+        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                            object: nil, queue: .main) { [weak self] note in
+            guard let self, self.wantsRunning, !self.isSuspended,
+                  (note.object as? AVAudioEngine) === self.audioEngine,
+                  !self.audioEngine.isRunning else { return }
+            // Keep the engine: in the background it can only be resumed in place
+            AWDiagnosticsLog.shared.log(.info, "audio", "Audio sensor restarting: audio engine configuration changed")
+            self.restartAttempt = 0
+            self.scheduleStart(after: self.restartDelays[0])
+        })
     }
     
     deinit {
@@ -195,19 +222,141 @@ final public class AWAudioSensor: AwareSensor, ObservableObject{
         NotificationCenter.default.removeObserver(self,
                                                   name: AVAudioSession.interruptionNotification,
                                                   object: AVAudioSession.sharedInstance())
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
     
 
     
+    /// Whether the audio engine is capturing (false after an interruption until it restarts)
+    public var isEngineRunning: Bool { audioEngine.isRunning }
+
+    /// Whether the sensor was stopped by an audio session interruption and waits for its end
+    public var isSuspendedByInterruption: Bool { isSuspended }
+
     /** =========== start operation ================= */
     
     public override func start() {
-        self.startSensor()
+        DispatchQueue.main.async {
+            self.wantsRunning = true
+            self.isSuspended = false
+            self.cancelRestart()
+            self.restartAttempt = 0
+            self.startSensor()
+        }
     }
     
     public override func stop(){
-        self.stopAudioProcessing()
-        self.stopAudioRecord()
+        DispatchQueue.main.async {
+            self.wantsRunning = false
+            self.isSuspended = false
+            self.cancelRestart()
+            self.stopCapture()
+            AWResumeNotifier.cancel()
+        }
+    }
+
+    /// Restart the capture if the sensor is started but the audio engine is not running (for example
+    /// after an interruption that never ended, or after the restarts gave up). Call it when the app
+    /// comes back to the foreground, where watchOS allows starting audio input.
+    public func resumeIfNeeded() {
+        DispatchQueue.main.async {
+            guard self.wantsRunning, self.capturesWithEngine, !self.audioEngine.isRunning else { return }
+            // Now, without waiting for a retry scheduled in the background
+            self.cancelRestart()
+            self.isSuspended = false
+            self.restartAttempt = 0
+            AWDiagnosticsLog.shared.log(.info, "audio", "Audio sensor not running: restarting")
+            self.startSensor()
+        }
+    }
+
+    private var capturesWithEngine: Bool {
+        CONFIG.activateAmbientNoiseSensor || CONFIG.activateAudioClassificationSensor
+    }
+
+    private func stopCapture() {
+        stopAudioProcessing()
+        stopAudioRecord()
+    }
+
+    /// Stop the capture and start it again with a new audio engine
+    private func restart(reason: String) {
+        AWDiagnosticsLog.shared.log(.info, "audio", "Audio sensor restarting: \(reason)")
+        isSuspended = false
+        cancelRestart()
+        restartAttempt = 0
+        stopCapture()
+        scheduleStart(after: restartDelays[0])
+    }
+
+    private func cancelRestart() {
+        restartWorkItem?.cancel()
+        restartWorkItem = nil
+    }
+
+    private func scheduleStart(after delay: TimeInterval) {
+        cancelRestart()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.restartWorkItem = nil
+            guard self.wantsRunning, !self.isSuspended else { return }
+            self.attemptStart()
+        }
+        restartWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    /// Restart attempt. In the background watchOS refuses a new audio input, so the interrupted
+    /// session and engine are resumed in place; in the foreground the capture is recreated.
+    private func attemptStart() {
+        if AWAppState.isInBackground && isCaptureSetUp {
+            resumeInPlace()
+        } else {
+            startSensor()
+        }
+    }
+
+    /// As the original restart of this sensor: only engine.start(), which activates the session
+    /// itself. An explicit setActive(true) is refused in the background; it is only the fallback.
+    private func resumeInPlace() {
+        do {
+            if !audioEngine.isRunning {
+                try audioEngine.start()
+            }
+            AWDiagnosticsLog.shared.log(.info, "audio", "Audio sensor resumed in the background (engine.start)"
+                + (restartAttempt > 0 ? " after \(restartAttempt) retries" : ""))
+            restartAttempt = 0
+            AWResumeNotifier.cancel()
+        } catch {
+            let startError = AWAudioError.describe(error)
+            do {
+                try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
+                try audioEngine.start()
+                AWDiagnosticsLog.shared.log(.info, "audio", "Audio sensor resumed in the background (setActive + engine.start)")
+                restartAttempt = 0
+                AWResumeNotifier.cancel()
+            } catch {
+                // Keep the engine for the next attempt
+                startFailed("resume in background: engine.start \(startError); setActive \(AWAudioError.describe(error))", teardown: false)
+            }
+        }
+    }
+
+    /// A start failed: try again later, up to `restartDelays.count` times
+    private func startFailed(_ reason: String, teardown: Bool = true) {
+        if teardown {
+            stopCapture()
+        }
+        guard wantsRunning else { return }
+        if restartAttempt < restartDelays.count {
+            let delay = restartDelays[restartAttempt]
+            restartAttempt += 1
+            AWDiagnosticsLog.shared.log(.warning, "audio", "Audio sensor start failed (\(reason)): retry \(restartAttempt)/\(restartDelays.count) in \(Int(delay))s")
+            scheduleStart(after: delay)
+        } else {
+            AWDiagnosticsLog.shared.log(.error, "audio", "Audio sensor start failed (\(reason)) after \(restartDelays.count) retries: waiting for the app to come to the foreground")
+            AWResumeNotifier.schedule(after: 1, reason: "Audio sensing could not be restarted")
+        }
     }
     
     public override func sync(force: Bool = false) {
@@ -218,47 +367,62 @@ final public class AWAudioSensor: AwareSensor, ObservableObject{
     
     /** ==== start operations === */
     
+    /// Main thread. Activates the audio session and starts the capture with a new audio engine: after
+    /// an interruption the old engine's input reports no channel, and the session is deactivated.
     private func startSensor(){
         if (self.CONFIG.debug){
             showAvailableInputs()
         }
-        
-        if(audioEngine.inputNode.inputFormat(forBus: self.CONFIG.onBus).channelCount == 0){
-            setNotificationForSensorReboot()
-            return
-        }
-        
-        
-        // Configure the audio session for the app.
+
         let audioSession = AVAudioSession.sharedInstance()
         audioSession.requestRecordPermission { granted in
-            if granted {
-                do {
-                    if (!self.isReadySessionCategory) {
-                        try audioSession.setCategory(.record,
-                                                     mode: .default,
-                                                     options: [])
-                        try audioSession.setActive(true, options: .notifyOthersOnDeactivation) //.notifyOthersOnDeactivation)
-                        self.isReadySessionCategory = true
-                    }
-                }catch{
-                    print(error)
+            DispatchQueue.main.async {
+                guard self.wantsRunning, !self.isSuspended else { return }
+                guard granted else {
+                    AWDiagnosticsLog.shared.log(.error, "audio", "Audio sensor not started: microphone permission denied")
+                    return
                 }
-                
-                if (self.CONFIG.activateAmbientNoiseSensor || self.CONFIG.activateAudioClassificationSensor) {
-                    self.startAudioProcessing(inputNode: self.audioEngine.inputNode)
+
+                self.stopCapture()
+                self.audioEngine = AVAudioEngine()
+
+                do {
+                    try audioSession.setCategory(.record, mode: .default, options: [])
+                    try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+                    self.isReadySessionCategory = true
+                } catch {
+                    print(error)
+                    self.startFailed("audio session: \(AWAudioError.describe(error))")
+                    return
+                }
+
+                if self.capturesWithEngine {
+                    guard self.audioEngine.inputNode.inputFormat(forBus: self.CONFIG.onBus).channelCount > 0 else {
+                        self.startFailed("no audio input channel")
+                        return
+                    }
+                    if let error = self.startAudioProcessing(inputNode: self.audioEngine.inputNode) {
+                        self.startFailed("audio engine: \(AWAudioError.describe(error))")
+                        return
+                    }
                 }
 
                 if (self.CONFIG.activateRawAudioSensor){
                     let audioFile = self.createFileUrl(fileName: "audio_\(Int(Date().timeIntervalSince1970)).m4a")
                     self.startAudioRecord(audioFile: audioFile, inputNode: self.audioEngine.inputNode)
                 }
-                
+
+                if self.restartAttempt > 0 {
+                    AWDiagnosticsLog.shared.log(.info, "audio", "Audio sensor started after \(self.restartAttempt) retries")
+                }
+                self.restartAttempt = 0
+                AWResumeNotifier.cancel()
             }
         }
     }
     
-    private func startAudioProcessing(inputNode:AVAudioInputNode){
+    /// Returns the error if the audio engine did not start
+    private func startAudioProcessing(inputNode:AVAudioInputNode) -> Error? {
         resetDutyCycle()
         
         let inputFormat = inputNode.inputFormat(forBus: self.CONFIG.onBus)
@@ -358,11 +522,15 @@ final public class AWAudioSensor: AwareSensor, ObservableObject{
 
         do {
             try audioEngine.start()
+            isCaptureSetUp = true
             if CONFIG.debug {
                 showAudioRoute()
             }
+            return nil
         }catch {
+            AWDiagnosticsLog.shared.log(.error, "audio", "Audio engine failed to start: \(error.localizedDescription)")
             print(error)
+            return error
         }
     }
     
@@ -405,6 +573,7 @@ final public class AWAudioSensor: AwareSensor, ObservableObject{
 
     
     private func stopAudioProcessing(){
+        isCaptureSetUp = false
         // self.removeRemoteCommandEvents()
         self.audioEngine.stop()
         self.audioEngine.disconnectNodeOutput(self.audioEngine.inputNode)
@@ -450,28 +619,6 @@ final public class AWAudioSensor: AwareSensor, ObservableObject{
         }
     }
     
-    private func setNotificationForSensorReboot(){
-        print("Not enough available inputs!")
-        audioEngine.reset()
-        
-        let content = UNMutableNotificationContent()
-        content.title = "Error: Please Restart!"
-        content.subtitle = "An audio session is crashed by an interrupt event (maybe Siri). Please restart the sensors manually."
-        content.sound = .defaultCritical
-        content.categoryIdentifier = "awareWatch"
-        let category = UNNotificationCategory(identifier: "awareWatch", actions: [], intentIdentifiers: [], options: [])
-        UNUserNotificationCenter.current().setNotificationCategories([category])
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false)
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger)
-        UNUserNotificationCenter.current().add(request) { (error) in
-            if let error = error{
-                print(error.localizedDescription)
-            }else{
-                print("scheduled successfully")
-            }
-        }
-    }
-
     public func currentDutyCycleStatus(now: Date = Date()) -> AWAudioDutyCycleStatus? {
         guard CONFIG.dutyCycleEnabled else { return nil }
         let isActive = shouldProcessAudio(now: now)
@@ -538,43 +685,34 @@ final public class AWAudioSensor: AwareSensor, ObservableObject{
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
             return
         }
-
-        switch type {
-        case .began:
-            if let handler = beginInterruptionHandler {
-                handler()
-            }
-            // 割り込みが開始された
-            print("Interruption began")
-            if !isSuspended {
-                isSuspended = true
-                self.stop()
-            }
-            // 必要に応じてここで録音を一時停止など
-        case .ended:
-            if let handler = endInterruptionHandler {
-                handler()
-            }
-            // 割り込みが終了した
-            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                if options.contains(.shouldResume) {
-                    // 割り込み後に再開可能
-                    print("Interruption ended - should resume")
-                    // 録音を再開するなど
-                    if isSuspended {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                            self.start()
-                        }
-                        isSuspended = false
-                    }
-
-                } else {
-                    print("Interruption ended - should not resume")
+        let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+        DispatchQueue.main.async {
+            // Only while started: a stopped (or never started) sensor must not start on an interruption end
+            guard self.wantsRunning else { return }
+            switch type {
+            case .began:
+                self.beginInterruptionHandler?()
+                // Shown only if the capture does not run again in time (cancelled on resume)
+                AWResumeNotifier.schedule(reason: "The microphone was taken by Siri, a call or another app")
+                if !self.isSuspended {
+                    // The system stops the audio input. Keep the session and engine: if the
+                    // interruption ends in the background, only resuming them in place is allowed
+                    self.isSuspended = true
+                    self.cancelRestart()
                 }
+            case .ended:
+                self.endInterruptionHandler?()
+                guard self.isSuspended else { return }
+                self.isSuspended = false
+                // Restart even without shouldResume: sensing must go on after Siri, calls, etc.
+                // (shouldResume is often missing for recording apps)
+                let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsValue).contains(.shouldResume)
+                AWDiagnosticsLog.shared.log(.info, "audio", "Audio sensor restarting after the interruption\(shouldResume ? "" : " (no shouldResume)")")
+                self.restartAttempt = 0
+                self.scheduleStart(after: self.restartDelays[0])
+            @unknown default:
+                break
             }
-        @unknown default:
-            break
         }
     }
 }

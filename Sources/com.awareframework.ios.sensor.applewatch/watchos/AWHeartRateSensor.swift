@@ -90,6 +90,8 @@ public class AWHeartRateSensor: AwareSensor, ObservableObject {
                         self.hrMonitoringQuery = query
                         self.healthStore.execute(query)
                     }
+                } else {
+                    AWDiagnosticsLog.shared.log(.error, "heartrate", "HealthKit authorization failed: \(error?.localizedDescription ?? "not authorized")")
                 }
             }
         }
@@ -125,10 +127,16 @@ public class AWHeartRateSensor: AwareSensor, ObservableObject {
 
 
         let heartRateQuery = HKAnchoredObjectQuery(type: quantityType, predicate: predicate, anchor: nil, limit: Int(HKObjectQueryNoLimit)) { (query, sampleObjects, deletedObjects, newAnchor, error) -> Void in
+            if let error {
+                AWDiagnosticsLog.shared.log(.error, "heartrate", "Heart rate query failed: \(error.localizedDescription)")
+            }
             self.updateHeartRate(sampleObjects)
         }
 
         heartRateQuery.updateHandler = {(query, samples, deleteObjects, newAnchor, error) -> Void in
+            if let error {
+                AWDiagnosticsLog.shared.log(.error, "heartrate", "Heart rate updates failed: \(error.localizedDescription)")
+            }
             self.updateHeartRate(samples)
         }
         return heartRateQuery
