@@ -142,7 +142,7 @@ These values are included in the settings dictionary sent to the Watch via `get_
 |------|-------------|
 | `.none` | Does not start a background runtime session. Use only when foreground collection is enough. |
 | `.workout` | Starts an `HKWorkoutSession` with activity type `.other`. This can appear as an exercise/workout session in Apple fitness surfaces and should not be used when no workout history must remain. |
-| `.microphone` | Starts a no-op microphone capture session for background audio runtime. It does not save audio or ambient-noise records unless `AWAudioSensor` itself is enabled. Requires microphone permission and the audio background mode. |
+| `.microphone` | Starts a no-op microphone capture session for background audio runtime. It does not save audio or ambient-noise records unless `AWAudioSensor` itself is enabled. Requires microphone permission and the audio background mode. watchOS sometimes interrupts it when the app leaves the screen, and the app is then suspended: call `AWSensorManager.shared.resumeIfNeeded()` when the app comes back to the foreground to restart it. |
 
 ## Development
 The following source code shows a minimum sample code for collecting sensor data on a smartwatch. A developer has to write source codes on both iOS and wathcOS as follows.
